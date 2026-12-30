@@ -1,0 +1,21 @@
+# OS files
+.DS_Store
+
+# Maven build outputs
+**/target/
+dependency-reduced-pom.xml
+
+# Compiled Java classes and logs
+*.class
+*.log
+
+# IDE metadata
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+
+# Local zip archive
+crd-guide-with-image-folder.zip

@@ -1,0 +1,7 @@
+apiVersion: demo.example.com/v1
+kind: WebApp
+metadata:
+  name: shop
+spec:
+  image: nginx:1.27-alpine
+  replicas: 1
