@@ -3,6 +3,7 @@ package com.example.mysqlcrd.service.impl;
 import com.example.mysqlcrd.config.MysqlCrdProperties;
 import com.example.mysqlcrd.model.MysqlCrdConstants;
 import com.example.mysqlcrd.service.MysqlControllerService;
+import com.example.mysqlcrd.service.MysqlWorkloadReconcilerService;
 import com.google.gson.reflect.TypeToken;
 import io.kubernetes.client.custom.V1Patch;
 import io.kubernetes.client.openapi.ApiClient;
@@ -58,6 +59,7 @@ public class MysqlControllerServiceImpl implements MysqlControllerService {
     private static final String EVENT_ERROR = "ERROR";
 
     private final MysqlCrdProperties properties;
+    private final MysqlWorkloadReconcilerService workloadReconciler;
     private final MeterRegistry meterRegistry;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -74,11 +76,16 @@ public class MysqlControllerServiceImpl implements MysqlControllerService {
     /**
      * Creates the controller service.
      *
-     * @param properties    CRD and controller configuration properties
-     * @param meterRegistry Micrometer registry for Prometheus metrics
+     * @param properties         CRD and controller configuration properties
+     * @param workloadReconciler reconciler managing Secret, Services, and StatefulSet
+     * @param meterRegistry      Micrometer registry for Prometheus metrics
      */
-    public MysqlControllerServiceImpl(MysqlCrdProperties properties, MeterRegistry meterRegistry) {
+    public MysqlControllerServiceImpl(
+            MysqlCrdProperties properties,
+            MysqlWorkloadReconcilerService workloadReconciler,
+            MeterRegistry meterRegistry) {
         this.properties = properties;
+        this.workloadReconciler = workloadReconciler;
         this.meterRegistry = meterRegistry;
     }
 
@@ -274,6 +281,11 @@ public class MysqlControllerServiceImpl implements MysqlControllerService {
             Object resourceLimits = spec.get(MysqlCrdConstants.FIELD_RESOURCE_LIMITS);
 
             boolean statusUpdated = false;
+            String workloadSummary = "disabled";
+            if (properties.getWorkload().isEnabled()) {
+                workloadSummary = workloadReconciler.reconcile(customObjectsApi.getApiClient(), resource);
+            }
+
             if (properties.getController().isUpdateStatus()
                     && needsStatusUpdate(status, desiredClusterSize)) {
                 patchStatus(customObjectsApi, group, version, namespace, plural, name, desiredClusterSize);
@@ -281,9 +293,9 @@ public class MysqlControllerServiceImpl implements MysqlControllerService {
             }
 
             meterRegistry.counter(METRIC_EVENTS_TOTAL, "type", action).increment();
-            LOGGER.info("[{}] Handled MySQL {}/{} (resourceVersion={}) -> version={}, encoding={}, cluster-size={}, autoscaling={}, resource-limits={}, statusUpdated={}",
+            LOGGER.info("[{}] Handled MySQL {}/{} (resourceVersion={}) -> version={}, encoding={}, cluster-size={}, autoscaling={}, resource-limits={}, statusUpdated={}, workload=[{}]",
                     action, namespace, name, resourceVersion, mysqlVersion, encoding, desiredClusterSize,
-                    autoscaling, resourceLimits, statusUpdated);
+                    autoscaling, resourceLimits, statusUpdated, workloadSummary);
         } finally {
             MDC.clear();
         }

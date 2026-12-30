@@ -5,38 +5,110 @@
 > Inspired by Hin Lam's series:
 > [Part 1 — Kubernetes Custom Resource Definition](https://blog.hinlam.com/kubernetes-custom-resource-definition-implement-in-java-part-1-a9e726e78c98) &
 > [Part 2 — Coding K8S Resource in Java](https://blog.hinlam.com/coding-k8s-resource-in-java-part-2-java-client-4d3341687477),
-> modernized from 2019 (`apiextensions/v1beta1`, Spring Boot 2.1, Java 11) to current stable APIs and production-grade operator structure.
+> modernized to current APIs and **real `StatefulSet` + `Service` + `Secret` reconciliation**.
 
 ---
 
 ## 1. What is a CRD? 🤔
 
-Kubernetes comes with built-in resource kinds like **Pod**, **Service**, and **Deployment**.
-If you want Kubernetes to store and validate a new resource called **`MySQL`**, you first register a **CRD (Custom Resource Definition)**.
-
 | Word | Plain meaning | Java idea |
 |---|---|---|
 | CRD (`mysqls.database.hinlam.io`) | The blank form design + validation rules | a `class` |
 | Custom Resource (`first-mysql.yaml`) | One filled-in `MySQL` order | an `object` |
-| Controller (`MysqlControllerServiceImpl`) | The resilient background service that watches `MySQL` objects, updates `.status`, and exports metrics/health | a long-running service |
-
-📌 **Remember:** applying the CRD only lets Kubernetes **store and validate** `MySQL` resources. Nothing reacts to them until the controller runs.
+| Operator (`mysql-crd-operator`) | Watches `MySQL` objects and creates/scales the real database resources | a long-running service |
 
 ---
 
-## 2. How this compares to `webapp-operator` ⚖️
+## 2. What resources does the operator create for each `MySQL` CR? 🏗️
+
+When you run `kubectl apply -f first-mysql.yaml` (`name: mysql-cluster-a`), the operator creates **4 owned resources** (all linked via `OwnerReference`, so `kubectl delete ms mysql-cluster-a` removes them automatically):
+
+| Resource | Name | Why it exists |
+|---|---|---|
+| **`Secret`** | `mysql-cluster-a-auth` | Stores a randomly generated `root-password` (created once, never overwritten on scale). |
+| **Headless `Service`** | `mysql-cluster-a-headless` | `clusterIP: None`, port `3306` — gives each pod a stable DNS name (`mysql-cluster-a-0.mysql-cluster-a-headless.default.svc.cluster.local`). |
+| **Client `Service`** | `mysql-cluster-a` | Stable port `3306` endpoint. Configurable type: `ClusterIP` (default), `NodePort`, or `LoadBalancer`. |
+| **`StatefulSet`** | `mysql-cluster-a` | Runs `mysql:<mysql-version>` pods (`replicas = spec.cluster-size`), mounts persistent storage (`PVC` per pod at `/var/lib/mysql`), sets `MYSQL_ROOT_PASSWORD` from the `Secret`, applies `CPU`/`RAM`/`Disk` limits, and configures TCP `3306` readiness/liveness probes. |
+
+> **Why `StatefulSet` instead of `Deployment`?**
+> Databases need **stable pod identities** (`mysql-cluster-a-0`, `mysql-cluster-a-1`, ...), **ordered startup**, and **dedicated persistent storage (`PVC`) per pod**. A plain `Deployment` shares/replaces random pod names and is meant for stateless apps like `webapp-operator`.
+
+### What happens when you increase replicas (`cluster-size`)?
+
+When you run:
+```bash
+kubectl scale ms mysql-cluster-a --replicas=3
+# or edit spec.cluster-size in first-mysql.yaml and re-apply
+```
+
+1. **Kubernetes API server validates** `cluster-size` against the CRD schema (`1..7`). Values like `9` are rejected immediately.
+2. **Operator receives a `MODIFIED` event** on `mysql-cluster-a`.
+3. **`MysqlWorkloadReconcilerServiceImpl` patches `StatefulSet/mysql-cluster-a`** with `spec.replicas: 3` (leaving immutable `volumeClaimTemplates` untouched).
+4. **Kubernetes creates `pod/mysql-cluster-a-2`** with its own new `PVC` (`data-mysql-cluster-a-2`) and stable DNS name (`mysql-cluster-a-2.mysql-cluster-a-headless.default.svc.cluster.local:3306`).
+5. **The operator updates `status.cluster-size: 3` and `status.phase: Reconciled`.**
+6. **Client `Service` (`mysql-cluster-a:3306`)** automatically updates its Endpoints to include the ready pod(s).
+
+> ⚠️ **Important database caveat (read this!):**
+> Scaling a `StatefulSet` from `2` → `3` adds a **new independent MySQL pod** with its own empty disk — it does **not** automatically configure MySQL primary/replica data replication or failover!
+> For real replicated production MySQL clusters, use **MySQL Group Replication / InnoDB Cluster**, **Percona Operator for MySQL**, **MySQL Operator for Kubernetes**, or **Vitess**.
+
+---
+
+## 3. How this compares to `webapp-operator` ⚖️
 
 | Feature | `webapp-operator` | `mysql-crd-java` |
 |---|---|---|
 | Framework | Plain Java Maven | Spring Boot `3.5.8` + Actuator + Prometheus |
-| K8s Client | Fabric8 (`io.fabric8:kubernetes-client` `8.0.0`) | Official K8s Java Client (`io.kubernetes:client-java` `28.0.0`) |
-| CRD Authoring | Java annotations (`@Min`, `@Max`, `@Required`) + Maven plugin | Programmatic `V1CustomResourceDefinitionBuilder` |
-| Resilience & Observability | Informer resync + SLF4J | Background watch loop, exponential backoff, graceful shutdown, MDC correlation IDs, `HealthIndicator`, Prometheus metrics |
-| Deployment | Single-stage `Dockerfile` + `operator.yaml` | Multi-stage non-root `Dockerfile`, `.dockerignore`, hardened `k8s/operator.yaml` (probes, `readOnlyRootFilesystem`, `seccompProfile`, resource limits) |
+| K8s Client | Fabric8 (`8.0.0`) | Official K8s Java Client (`28.0.0`) |
+| CRD Authoring | Annotations + Maven plugin | Programmatic `V1CustomResourceDefinitionBuilder` |
+| Managed Workload | `Deployment` + `Service` (stateless nginx/httpd) | `StatefulSet` + headless `Service` + client `Service` + `Secret` + per-pod `PVC` |
+| Observability & Resilience | Informer resync + SLF4J | Background watch + exponential backoff, graceful shutdown, MDC logs, `HealthIndicator`, Prometheus metrics |
 
 ---
 
-## 3. Project structure 📁
+## 4. Sequence diagram
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant API as Kubernetes API Server
+    participant Ctrl as MysqlControllerServiceImpl
+    participant Rec as MysqlWorkloadReconcilerServiceImpl
+    participant K8s as Secret, Services, StatefulSet & Pods
+
+    User->>API: kubectl apply -f generated/mysql-crd.yaml
+    User->>API: kubectl apply -f k8s/operator.yaml
+    API->>Ctrl: Start operator pod (UID 10001, RBAC)
+    Ctrl->>API: Open Watch stream on database.hinlam.io/v1alpha1 mysqls
+
+    User->>API: kubectl apply -f first-mysql.yaml
+    API-->>API: Validate OpenAPI v3 schema (cluster-size 1..7, encoding enum)
+    alt Invalid spec (for example, cluster-size: 9)
+        API-->>User: Reject (Invalid value)
+    else Valid MySQL CR
+        API->>Ctrl: Watch event ADDED default/mysql-cluster-a
+        Ctrl->>Rec: reconcile(client, resource)
+        Rec->>K8s: Create Secret (mysql-cluster-a-auth) if missing
+        Rec->>K8s: Create headless Service (mysql-cluster-a-headless)
+        Rec->>K8s: Create client Service (mysql-cluster-a:3306)
+        Rec->>K8s: Create/Patch StatefulSet (replicas=2, mysql:8.0, PVC)
+        Ctrl->>API: PATCH mysqls/status (cluster-size=2, phase=Reconciled)
+
+        User->>API: kubectl scale ms mysql-cluster-a --replicas=3
+        API->>Ctrl: Watch event MODIFIED default/mysql-cluster-a
+        Ctrl->>Rec: reconcile -> patch StatefulSet replicas=3
+        K8s-->>K8s: Spawn mysql-cluster-a-2 + PVC
+        Ctrl->>API: PATCH mysqls/status (cluster-size=3, phase=Reconciled)
+
+        User->>API: kubectl delete ms mysql-cluster-a
+        API->>Ctrl: Watch event DELETED default/mysql-cluster-a
+        API->>K8s: Garbage-collect Secret, Services & StatefulSet (OwnerReference)
+    end
+```
+
+---
+
+## 5. Project structure 📁
 
 ```text
 mysql-crd-java/
@@ -45,8 +117,8 @@ mysql-crd-java/
 ├── .dockerignore
 ├── first-mysql.yaml                            (sample MySQL CR)
 ├── k8s/
-│   └── operator.yaml                           (ServiceAccount, RBAC, Service, hardened Deployment)
-├── generated/                                  (created when export-enabled=true)
+│   └── operator.yaml                           (ServiceAccount, RBAC, Service, Deployment)
+├── generated/
 │   ├── mysql-crd.yaml
 │   └── mysql-crd.json
 └── src/
@@ -54,20 +126,22 @@ mysql-crd-java/
     │   ├── java/com/example/mysqlcrd/
     │   │   ├── MysqlCrdApplication.java
     │   │   ├── config/
-    │   │   │   ├── MysqlCrdProperties.java     (type-safe @ConfigurationProperties)
-    │   │   │   └── MysqlWatchHealthIndicator.java (Actuator readiness probe)
+    │   │   │   ├── MysqlCrdProperties.java
+    │   │   │   └── MysqlWatchHealthIndicator.java
     │   │   ├── model/
-    │   │   │   └── MysqlCrdConstants.java      (schema fields, enums, bounds)
+    │   │   │   └── MysqlCrdConstants.java
     │   │   ├── runner/
     │   │   │   └── MysqlCrdRunner.java
     │   │   └── service/
     │   │       ├── MysqlCrdBuilderService.java
     │   │       ├── MysqlCrdExportService.java
     │   │       ├── MysqlControllerService.java
+    │   │       ├── MysqlWorkloadReconcilerService.java
     │   │       └── impl/
     │   │           ├── MysqlCrdBuilderServiceImpl.java
     │   │           ├── MysqlCrdExportServiceImpl.java
-    │   │           └── MysqlControllerServiceImpl.java
+    │   │           ├── MysqlControllerServiceImpl.java
+    │   │           └── MysqlWorkloadReconcilerServiceImpl.java
     │   └── resources/
     │       └── application.yml
     └── test/
@@ -78,184 +152,161 @@ mysql-crd-java/
 
 ---
 
-## 4. What is the job of the controller? 👷
+## 6. Build, deploy, and run 🚀
 
-In short: **stay connected to Kubernetes, watch every `MySQL` resource, reconcile its `.status` to match `.spec`, expose health/metrics, and survive disconnects or restarts.**
-
-| Step | What it does |
-|---|---|
-| 1. **Build** | `MysqlCrdBuilderServiceImpl` constructs `mysqls.database.hinlam.io` (`apiextensions.k8s.io/v1`) with OpenAPI v3 validation, `ClusterSize` printer column, `ms` short name, `hinlamdb` category, and `status`/`scale` subresources. |
-| 2. **Export** | When `mysql-crd.export-enabled=true`, `MysqlCrdExportServiceImpl` writes clean `generated/mysql-crd.yaml` and `generated/mysql-crd.json` using `JSON.getGson()` (fixes Java 17/21 `OffsetDateTime` reflection), prunes empty builder collections while preserving `subresources.status: {}`, and normalizes `3.0` → `3`. |
-| 3. **Watch (Resilient)** | `MysqlControllerServiceImpl` runs on a dedicated background thread (`mysql-crd-watcher`), automatically reconnects when the 5-minute watch times out or errors with exponential backoff (`1s` → `30s`), and shuts down cleanly on `SIGTERM`. |
-| 4. **Reconcile Status** | Patches `status.cluster-size` and `status.phase=Reconciled` using JSON Merge Patch on `mysqls/status` only when drift exists (prevents self-triggering update loops). |
-| 5. **Observe** | Attaches MDC fields (`correlationId`, `mysqlResource`, `eventType`) to every log line, exposes `/actuator/health/liveness`, `/actuator/health/readiness` (backed by `MysqlWatchHealthIndicator`), and Prometheus metrics at `/actuator/prometheus`. |
-
-### Sequence diagram
-
-```mermaid
-sequenceDiagram
-    actor User
-    participant API as Kubernetes API Server
-    participant Ctrl as MysqlControllerServiceImpl
-    participant Obs as Actuator & Prometheus
-
-    User->>API: kubectl apply -f generated/mysql-crd.yaml
-    API-->>User: CRD mysqls.database.hinlam.io installed
-
-    User->>API: kubectl apply -f k8s/operator.yaml
-    API->>Ctrl: Start pod (non-root UID 10001, ServiceAccount RBAC)
-    Ctrl->>API: Open Watch stream on database.hinlam.io/v1alpha1 mysqls
-    API-->>Ctrl: Stream established
-    Ctrl->>Obs: Readiness UP (watching=true)
-
-    User->>API: kubectl apply -f first-mysql.yaml
-    API-->>API: Validate OpenAPI v3 schema
-    alt Invalid spec (cluster-size: 9 or bad encoding)
-        API-->>User: Reject (Invalid value)
-    else Valid MySQL CR
-        API->>Ctrl: Watch event ADDED default/mysql-cluster-a
-        Ctrl->>API: PATCH mysqls/status (cluster-size=5, phase=Reconciled)
-        Ctrl->>Obs: Increment mysql.crd.events.total{type="ADD"}
-        Ctrl-->>Ctrl: Log [ADD] with correlationId, mysqlResource, spec
-
-        User->>API: kubectl scale ms mysql-cluster-a --replicas=6
-        API->>Ctrl: Watch event MODIFIED default/mysql-cluster-a
-        Ctrl->>API: PATCH mysqls/status (cluster-size=6, phase=Reconciled)
-        Ctrl->>Obs: Increment mysql.crd.events.total{type="UPDATE"}
-
-        User->>API: kubectl delete ms mysql-cluster-a
-        API->>Ctrl: Watch event DELETED default/mysql-cluster-a
-        Ctrl->>Obs: Increment mysql.crd.events.total{type="DELETED"}
-    end
-
-    Note over Ctrl,API: On watch timeout/error -> reconnect with exponential backoff (1s..30s)
-```
-
----
-
-## 5. Run locally (dev mode) 💻
+### Option A: Run operator inside Kubernetes with Docker (recommended)
 
 ```bash
 cd mysql-crd-java
 
-# 1. Build and run unit tests
+# 1. Build & run unit tests
 mvn clean package
 
-# 2. Generate CRD manifests (generated/mysql-crd.yaml & .json)
-java -jar target/mysql-crd-java-1.0.0.jar
+# 2. Build multi-stage non-root Docker image
+docker build -t mysql-crd-operator:1.0.0 .
 
-# 3. Install CRD on your cluster
+# 3. Load into kind (for cloud clusters: docker tag + docker push to your registry)
+kind load docker-image mysql-crd-operator:1.0.0 --name crd-demo
+
+# 4. Install CRD & operator
 kubectl apply -f generated/mysql-crd.yaml
-kubectl get crd mysqls.database.hinlam.io
+kubectl apply -f k8s/operator.yaml
+kubectl rollout status deployment/mysql-crd-operator
+kubectl logs -f deployment/mysql-crd-operator
+```
 
-# 4. Run the controller locally (leave running in Terminal 1)
+### Option B: Run operator locally against your cluster
+
+```bash
+cd mysql-crd-java
+mvn clean package
+java -jar target/mysql-crd-java-1.0.0.jar          # regenerates generated/mysql-crd.yaml & .json
+kubectl apply -f generated/mysql-crd.yaml
 java -jar target/mysql-crd-java-1.0.0.jar \
   --mysql-crd.controller.enabled=true \
   --mysql-crd.controller.namespace=default
 ```
 
-In **Terminal 2**:
+### Create, verify, and scale a MySQL cluster
 
 ```bash
+# Apply sample MySQL CR (uses laptop-friendly cluster-size: 2, RAM: 1Gi, Disk: 1Gi)
 kubectl apply -f first-mysql.yaml
-kubectl get ms                          # shows ClusterSize column
-kubectl get hinlamdb                    # category lookup
-kubectl scale ms mysql-cluster-a --replicas=6
-curl -s http://localhost:8080/actuator/health/readiness
-curl -s http://localhost:8080/actuator/prometheus | grep mysql_crd
+
+# Check everything the operator created
+kubectl get ms,statefulset,svc,pods,pvc,secret
+kubectl get hinlamdb
+
+# Scale up to 3 pods
+kubectl scale ms mysql-cluster-a --replicas=3
+kubectl get pods -w
+
+# Delete everything (OwnerReference garbage-collects Secret, Services & StatefulSet)
+# Note: Kubernetes retains StatefulSet PVCs by default so you don't lose data accidentally!
 kubectl delete ms mysql-cluster-a
+kubectl delete pvc -l app.kubernetes.io/instance=mysql-cluster-a   # manual data cleanup
 ```
 
 ---
 
-## 6. Build with Docker & deploy to Kubernetes (in-cluster) 🐳
+## 7. How to access MySQL (inside AND outside Kubernetes) 🔌
 
-### Step 1: Build the hardened multi-stage image
-
-[Dockerfile](Dockerfile) compiles with `eclipse-temurin:17-jdk-alpine` and runs as non-root `appuser` (`UID 10001`) on `eclipse-temurin:17-jre-alpine` with container-aware JVM flags (`-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError`).
+### Step 1: Get the generated root password
 
 ```bash
-cd mysql-crd-java
-docker build -t mysql-crd-operator:1.0.0 .
+MYSQL_PASSWORD=$(kubectl get secret mysql-cluster-a-auth -o jsonpath='{.data.root-password}' | base64 -d)
+echo "$MYSQL_PASSWORD"
 ```
 
-### Step 2: Load into `kind` (or push to your registry)
+### Inside Kubernetes (from another Pod / microservice)
 
-For **local `kind`**:
-```bash
-kind load docker-image mysql-crd-operator:1.0.0 --name crd-demo
-```
+| Target | Hostname | Port |
+|---|---|---|
+| Client Service (any ready pod) | `mysql-cluster-a.default.svc.cluster.local` | `3306` |
+| Specific Pod 0 | `mysql-cluster-a-0.mysql-cluster-a-headless.default.svc.cluster.local` | `3306` |
+| Specific Pod 1 | `mysql-cluster-a-1.mysql-cluster-a-headless.default.svc.cluster.local` | `3306` |
 
-For **production registry (EKS / GKE / AKS / Docker Hub / GHCR)**:
-```bash
-docker tag mysql-crd-operator:1.0.0 ghcr.io/<org>/mysql-crd-operator:1.0.0
-docker push ghcr.io/<org>/mysql-crd-operator:1.0.0
-# Update spec.template.spec.containers[0].image in k8s/operator.yaml
-# and pin by digest (@sha256:...) in production!
-```
-
-### Step 3: Deploy CRD and operator
+### Quick shell inside a MySQL pod
 
 ```bash
-kubectl apply -f generated/mysql-crd.yaml
-kubectl apply -f k8s/operator.yaml
-
-# Verify rollout, readiness, and logs
-kubectl rollout status deployment/mysql-crd-operator
-kubectl logs -f deployment/mysql-crd-operator
+kubectl exec -it mysql-cluster-a-0 -- mysql -u root -p
 ```
 
-### Step 4: Verify probes and metrics inside the cluster
+### Outside Kubernetes — Option 1: `kubectl port-forward` (best for dev & `kind`)
 
 ```bash
-kubectl port-forward svc/mysql-crd-operator 8080:8080
-curl -s http://localhost:8080/actuator/health/readiness
-curl -s http://localhost:8080/actuator/prometheus | grep mysql_crd
+kubectl port-forward svc/mysql-cluster-a 3306:3306
 ```
+
+Then in another terminal (or DBeaver / MySQL Workbench / IntelliJ Database tool):
+- **Host:** `127.0.0.1`
+- **Port:** `3306`
+- **User:** `root`
+- **Password:** value from `mysql-cluster-a-auth` Secret
+
+```bash
+mysql -h 127.0.0.1 -P 3306 -u root -p
+```
+
+### Outside Kubernetes — Option 2: `NodePort`
+
+Set `MYSQL_CRD_SERVICE_TYPE: "NodePort"` in `k8s/operator.yaml` (or pass `--mysql-crd.workload.service-type=NodePort`), re-apply, delete & let the operator recreate the client `Service`, then check the assigned port:
+
+```bash
+kubectl get svc mysql-cluster-a
+# Connect to <NODE_IP>:<NODE_PORT> (port in range 30000-32767)
+```
+
+*(For `kind`, expose extra port mappings in the `kind` cluster config if you want `localhost:<NODE_PORT>`.)*
+
+### Outside Kubernetes — Option 3: `LoadBalancer` (cloud EKS / GKE / AKS / MetalLB)
+
+Set `MYSQL_CRD_SERVICE_TYPE: "LoadBalancer"` in `k8s/operator.yaml`. Your cloud provider assigns a public/private external IP or DNS name:
+
+```bash
+kubectl get svc mysql-cluster-a -w
+# Connect to <EXTERNAL-IP>:3306
+```
+
+*(On `minikube`, run `minikube tunnel` in a separate terminal to allocate an external IP. For security, restrict `loadBalancerSourceRanges` or use a private VPC load balancer — never expose port `3306` openly to the internet!)*
+
+> **Why not a regular Ingress?**
+> Standard Kubernetes `Ingress` only routes **HTTP/HTTPS** (L7). MySQL speaks raw **TCP port `3306`** (L4). To expose TCP via a gateway, use either `LoadBalancer`, `NodePort`, VPN/bastion, or Gateway API `TCPRoute` / NGINX Ingress TCP Services ConfigMap.
 
 ---
 
-## 7. Security & observability built into `k8s/operator.yaml` 🔒
+## 8. Observability, health & security 🔒
 
-- **Least-privilege RBAC**: `ClusterRole` grants only `get`, `list`, `watch` on `mysqls` and `get`, `patch`, `update` on `mysqls/status`.
-- **Non-root container**: `runAsNonRoot: true`, `runAsUser: 10001`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`.
-- **Immutable filesystem**: `readOnlyRootFilesystem: true` with an `emptyDir` mounted at `/tmp`.
-- **Graceful shutdown**: `server.shutdown: graceful` + `terminationGracePeriodSeconds: 30` + `@PreDestroy` closes the active watch cleanly on `SIGTERM`.
-- **Health probes**:
-  - `livenessProbe` → `/actuator/health/liveness`
-  - `readinessProbe` → `/actuator/health/readiness` (includes `mysqlWatcher` — marks Pod unready when watch drops!)
-- **Custom Prometheus metrics**:
-  - `mysql_crd_events_total{type="ADD|UPDATE|DELETED|ERROR"}`
-  - `mysql_crd_watch_reconnects_total`
-  - `mysql_crd_status_updates_total`
-
----
-
-## 8. Production readiness guide (going from demo → real enterprise prod) ✅
-
-This project gives you the production **skeleton** (observability, backoff, status reconciliation, hardened Docker & K8s manifests). Before running a real database operator in production, implement these remaining items:
-
-1. **Real workload reconciliation**
-   - Currently the controller reconciles `MySQL` `.status` (`cluster-size`, `phase`). In production, reconcile a `StatefulSet`, headless `Service`, `ConfigMap`, `Secret`, `PersistentVolumeClaim`, and `PodDisruptionBudget` — or delegate to **Java Operator SDK** (`io.javaoperatorsdk:operator-framework`) / **Percona MySQL Operator** / **Vitess**.
-2. **High availability & leader election**
-   - `k8s/operator.yaml` runs `replicas: 1` (`strategy: Recreate`) so two pods don't double-reconcile.
-   - To run `replicas: 2+`, enable `coordination.k8s.io/v1` **Lease**-based leader election (`LeaderElectingController` from `client-java-extended`).
-3. **Informer cache + work queue + finalizers**
-   - Replace the raw `Watch` loop with `SharedInformerFactory` + `ControllerBuilder` (tracks `resourceVersion`, resyncs from cache, retries failed reconciles with rate limiting).
-   - Add Kubernetes **finalizers** if deleting a `MySQL` CR requires cleanup outside Kubernetes (backups, DNS, cloud volumes).
-4. **Admission webhooks & multi-version CRDs**
-   - Add validating/mutating admission webhooks for cross-field rules that OpenAPI v3 cannot express (for example, `scale-in < scale-out`).
-5. **Supply chain & CI/CD**
-   - Use **Helm** or **Kustomize** overlays (`dev`, `staging`, `prod`).
-   - Run **Trivy/Grype** vulnerability scans, sign images with **Cosign**, generate **SBOMs**, and pin base images + deployment images by SHA256 digest.
-   - Add a Kubernetes **`NetworkPolicy`** restricting ingress on port `8080` to Prometheus and egress only to the K8s API server.
-   - Configure Prometheus alerts on `mysql_crd_watch_reconnects_total` spikes or `mysqlWatcher` readiness `DOWN`.
-6. **Secrets management**
-   - Never put database passwords in CR `.spec`. Reference Kubernetes `Secret` names provisioned via External Secrets Operator / Vault.
+- **Operator endpoints** (`kubectl port-forward svc/mysql-crd-operator 8080:8080`):
+  - Liveness: `GET http://localhost:8080/actuator/health/liveness`
+  - Readiness (includes `mysqlWatcher`): `GET http://localhost:8080/actuator/health/readiness`
+  - Prometheus metrics: `GET http://localhost:8080/actuator/prometheus`
+    - `mysql_crd_events_total{type="ADD|UPDATE|DELETED|ERROR"}`
+    - `mysql_crd_watch_reconnects_total`
+    - `mysql_crd_status_updates_total`
+- **Least-privilege RBAC** in [k8s/operator.yaml](k8s/operator.yaml):
+  - `database.hinlam.io/mysqls`: `get`, `list`, `watch`
+  - `database.hinlam.io/mysqls/status`: `get`, `patch`, `update`
+  - `apps/statefulsets`: `get`, `list`, `watch`, `create`, `patch`, `update`
+  - `core/services`: `get`, `list`, `watch`, `create`, `patch`, `update`
+  - `core/secrets`: `get`, `create`
+- **Container hardening**: non-root `UID 10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, CPU/memory requests & limits, graceful shutdown (`@PreDestroy`).
 
 ---
 
-## 9. Configuration reference ⚙️
+## 9. Production readiness checklist ✅
+
+Before running a real production MySQL operator:
+1. **Replication & HA data layer**: Add MySQL Group Replication / InnoDB Cluster (or adopt Percona MySQL Operator / MySQL Operator / Vitess).
+2. **Operator HA**: Run `replicas: 2+` with `Lease`-based leader election (`LeaderElectingController` from `client-java-extended`).
+3. **Informer + WorkQueue + Finalizers**: Move from raw `Watch` to `SharedInformerFactory` + `ControllerBuilder` with rate-limited retries and finalizers for backup/cleanup tasks.
+4. **TLS, Backups & PodDisruptionBudget**: Enable MySQL TLS certs (cert-manager), automated backups (CronJob/S3), and `PodDisruptionBudget` (`minAvailable: 1`).
+5. **Security & CI/CD**: Add `NetworkPolicy`, Helm/Kustomize overlays, Trivy/Cosign image scanning & signing, and pin container images by SHA256 digest.
+6. **External Secrets**: Integrate Vault / External Secrets Operator instead of self-generated Kubernetes Secrets when required by compliance.
+
+---
+
+## 10. Configuration reference ⚙️
 
 | Property | Env variable | Default |
 |---|---|---|
@@ -264,22 +315,27 @@ This project gives you the production **skeleton** (observability, backoff, stat
 | `mysql-crd.version` | `MYSQL_CRD_VERSION` | `v1alpha1` |
 | `mysql-crd.kind` | `MYSQL_CRD_KIND` | `MySQL` |
 | `mysql-crd.short-name` | `MYSQL_CRD_SHORT_NAME` | `ms` |
-| `mysql-crd.output-dir` | `MYSQL_CRD_OUTPUT_DIR` | `generated` |
 | `mysql-crd.export-enabled` | `MYSQL_CRD_EXPORT_ENABLED` | `true` (`false` in Docker) |
 | `mysql-crd.controller.enabled` | `MYSQL_CRD_CONTROLLER_ENABLED` | `false` (`true` in Docker) |
-| `mysql-crd.controller.namespace` | `MYSQL_CRD_NAMESPACE` | `default` (Pod namespace in K8s) |
+| `mysql-crd.controller.namespace` | `MYSQL_CRD_NAMESPACE` | `default` |
+| `mysql-crd.controller.update-status` | `MYSQL_CRD_UPDATE_STATUS` | `true` |
 | `mysql-crd.controller.initial-backoff-ms` | `MYSQL_CRD_INITIAL_BACKOFF_MS` | `1000` |
 | `mysql-crd.controller.max-backoff-ms` | `MYSQL_CRD_MAX_BACKOFF_MS` | `30000` |
-| `mysql-crd.controller.update-status` | `MYSQL_CRD_UPDATE_STATUS` | `true` |
+| `mysql-crd.workload.enabled` | `MYSQL_CRD_WORKLOAD_ENABLED` | `true` |
+| `mysql-crd.workload.service-type` | `MYSQL_CRD_SERVICE_TYPE` | `ClusterIP` |
+| `mysql-crd.workload.default-storage-size` | `MYSQL_CRD_DEFAULT_STORAGE` | `1Gi` |
+| `mysql-crd.workload.default-cpu-request` | `MYSQL_CRD_DEFAULT_CPU_REQUEST` | `100m` |
+| `mysql-crd.workload.default-memory-request` | `MYSQL_CRD_DEFAULT_MEMORY_REQUEST` | `512Mi` |
 
 ---
 
-## 10. Troubleshooting 🔧
+## 11. Troubleshooting 🔧
 
 | You see | Try this |
 |---|---|
 | `no matches for kind "MySQL"` | Run `kubectl apply -f generated/mysql-crd.yaml` first |
-| `Invalid value: 9: should be less than or equal to 7` | OpenAPI v3 validation is working; use `cluster-size` `1..7` |
-| `readinessProbe` failing (`mysqlWatcher: DOWN`) | Check operator logs for `403 Forbidden` (RBAC), `404` (CRD missing), or API connectivity |
-| `403 Forbidden` patching `mysqls/status` | Re-apply `k8s/operator.yaml` and confirm `ClusterRoleBinding` matches pod `namespace` |
-| Watch disconnects after 5 minutes | Expected Kubernetes watch timeout — controller automatically reconnects with backoff |
+| `Invalid value: 9: should be less than or equal to 7` | CRD OpenAPI v3 validation working; use `cluster-size` `1..7` |
+| `403 Forbidden` creating `statefulsets`/`services`/`secrets` | Re-apply `k8s/operator.yaml` so updated `ClusterRole` takes effect |
+| Pod stuck `Pending` on `kind` | Lower `resource-limits.RAM` / `Disk` in `first-mysql.yaml` or check `kubectl describe pod mysql-cluster-a-0` |
+| Connection refused on `localhost:3306` | Confirm pod is `1/1 Running` (`kubectl get pods`) and `kubectl port-forward svc/mysql-cluster-a 3306:3306` is still running |
+| Access denied for `root` | Read the generated password from `mysql-cluster-a-auth` Secret (Step 1 of section 7) |

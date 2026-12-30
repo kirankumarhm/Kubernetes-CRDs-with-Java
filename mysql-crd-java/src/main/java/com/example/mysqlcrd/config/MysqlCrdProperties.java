@@ -40,6 +40,9 @@ public class MysqlCrdProperties {
     @Valid
     private ControllerProperties controller = new ControllerProperties();
 
+    @Valid
+    private WorkloadProperties workload = new WorkloadProperties();
+
     public String getGroup() {
         return group;
     }
@@ -102,6 +105,14 @@ public class MysqlCrdProperties {
 
     public void setController(ControllerProperties controller) {
         this.controller = controller;
+    }
+
+    public WorkloadProperties getWorkload() {
+        return workload;
+    }
+
+    public void setWorkload(WorkloadProperties workload) {
+        this.workload = workload;
     }
 
     /**
@@ -171,6 +182,66 @@ public class MysqlCrdProperties {
 
         public void setUpdateStatus(boolean updateStatus) {
             this.updateStatus = updateStatus;
+        }
+    }
+
+    /**
+     * Configuration for provisioned MySQL workload resources (StatefulSet, Services, Secret).
+     */
+    public static class WorkloadProperties {
+
+        private boolean enabled = true;
+
+        @NotBlank
+        private String serviceType = "ClusterIP";
+
+        @NotBlank
+        private String defaultStorageSize = "1Gi";
+
+        @NotBlank
+        private String defaultCpuRequest = "100m";
+
+        @NotBlank
+        private String defaultMemoryRequest = "512Mi";
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getServiceType() {
+            return serviceType;
+        }
+
+        public void setServiceType(String serviceType) {
+            this.serviceType = serviceType;
+        }
+
+        public String getDefaultStorageSize() {
+            return defaultStorageSize;
+        }
+
+        public void setDefaultStorageSize(String defaultStorageSize) {
+            this.defaultStorageSize = defaultStorageSize;
+        }
+
+        public String getDefaultCpuRequest() {
+            return defaultCpuRequest;
+        }
+
+        public void setDefaultCpuRequest(String defaultCpuRequest) {
+            this.defaultCpuRequest = defaultCpuRequest;
+        }
+
+        public String getDefaultMemoryRequest() {
+            return defaultMemoryRequest;
+        }
+
+        public void setDefaultMemoryRequest(String defaultMemoryRequest) {
+            this.defaultMemoryRequest = defaultMemoryRequest;
         }
     }
 }

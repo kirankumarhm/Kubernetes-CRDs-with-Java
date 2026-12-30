@@ -19,6 +19,15 @@ rules:
   - apiGroups: ["database.hinlam.io"]
     resources: ["mysqls/status"]
     verbs: ["get", "patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get", "list", "watch", "create", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "create", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -101,6 +110,11 @@ spec:
                   fieldPath: metadata.namespace
             - name: MYSQL_CRD_UPDATE_STATUS
               value: "true"
+            - name: MYSQL_CRD_WORKLOAD_ENABLED
+              value: "true"
+            # Change to "NodePort" or "LoadBalancer" for direct external access
+            - name: MYSQL_CRD_SERVICE_TYPE
+              value: "ClusterIP"
             - name: MYSQL_CRD_INITIAL_BACKOFF_MS
               value: "1000"
             - name: MYSQL_CRD_MAX_BACKOFF_MS

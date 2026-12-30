@@ -6,12 +6,13 @@ metadata:
 spec:
   mysql-version: 8.0
   mysql-db-encoding: utf8
-  cluster-size: 5 # Default in CRD is 3, min 1, max 7
+  # Laptop-friendly defaults below (original blog used cluster-size: 5, RAM: 10G, Disk: 200G)
+  cluster-size: 2       # Default in CRD is 3, min 1, max 7
   autoscaling:
     by: IO
-    scale-out: 0.8 # 80%
-    scale-in: 0.2 # 20%
+    scale-out: 0.8      # 80%
+    scale-in: 0.2       # 20%
   resource-limits:
-    CPU: 2
-    RAM: 10G
-    Disk: 200G
+    CPU: 1
+    RAM: 1Gi
+    Disk: 1Gi
