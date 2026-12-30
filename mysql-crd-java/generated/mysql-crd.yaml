@@ -1,0 +1,96 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: mysqls.database.hinlam.io
+spec:
+  group: database.hinlam.io
+  names:
+    categories:
+    - hinlamdb
+    - all
+    kind: MySQL
+    plural: mysqls
+    shortNames:
+    - ms
+    singular: mysql
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - description: Size of a MySQL cluster
+      jsonPath: .spec.cluster-size
+      name: ClusterSize
+      type: integer
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Schema for MySQL custom resource
+        properties:
+          spec:
+            properties:
+              mysql-version:
+                type: number
+              mysql-db-encoding:
+                enum:
+                - utf8
+                - swe7
+                - ascii
+                - cp932
+                type: string
+              cluster-size:
+                default: 3
+                maximum: 7
+                minimum: 1
+                type: integer
+              autoscaling:
+                properties:
+                  by:
+                    enum:
+                    - IO
+                    - CPU
+                    - RAM
+                    - Storage
+                    type: string
+                  scale-out:
+                    maximum: 1
+                    minimum: 0
+                    type: number
+                  scale-in:
+                    maximum: 1
+                    minimum: 0
+                    type: number
+                required:
+                - by
+                - scale-in
+                - scale-out
+                type: object
+              resource-limits:
+                properties:
+                  CPU:
+                    minimum: 1
+                    type: integer
+                  RAM:
+                    type: string
+                  Disk:
+                    type: string
+                type: object
+            required:
+            - autoscaling
+            type: object
+          status:
+            properties:
+              cluster-size:
+                type: integer
+              phase:
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      scale:
+        specReplicasPath: .spec.cluster-size
+        statusReplicasPath: .status.cluster-size
+      status: {
+        }

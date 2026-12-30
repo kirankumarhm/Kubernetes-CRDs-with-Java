@@ -1,0 +1,49 @@
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+
+spring:
+  application:
+    name: mysql-crd-java
+  lifecycle:
+    timeout-per-shutdown-phase: 15s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: always
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,mysqlWatcher
+
+mysql-crd:
+  group: ${MYSQL_CRD_GROUP:database.hinlam.io}
+  version: ${MYSQL_CRD_VERSION:v1alpha1}
+  kind: ${MYSQL_CRD_KIND:MySQL}
+  short-name: ${MYSQL_CRD_SHORT_NAME:ms}
+  categories:
+    - hinlamdb
+    - all
+  output-dir: ${MYSQL_CRD_OUTPUT_DIR:generated}
+  export-enabled: ${MYSQL_CRD_EXPORT_ENABLED:true}
+  controller:
+    enabled: ${MYSQL_CRD_CONTROLLER_ENABLED:false}
+    namespace: ${MYSQL_CRD_NAMESPACE:default}
+    resync-period-ms: ${MYSQL_CRD_RESYNC_PERIOD_MS:30000}
+    initial-backoff-ms: ${MYSQL_CRD_INITIAL_BACKOFF_MS:1000}
+    max-backoff-ms: ${MYSQL_CRD_MAX_BACKOFF_MS:30000}
+    update-status: ${MYSQL_CRD_UPDATE_STATUS:true}
+
+logging:
+  level:
+    com.example.mysqlcrd: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%thread] [%X{correlationId:-}] [%X{mysqlResource:-}] [%X{eventType:-}] %logger{36} - %msg%n"

@@ -1,0 +1,12 @@
+target/
+generated/
+.git/
+.gitignore
+.idea/
+*.iml
+.vscode/
+.DS_Store
+*.log
+README.md
+k8s/
+first-mysql.yaml
